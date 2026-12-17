@@ -1,0 +1,179 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'package:flutter_contacts/flutter_contacts.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:http/http.dart' as http;
+import 'policy.dart';
+import 'push_groups.dart';
+import 'flow_editor.dart';
+
+const firebaseConfigured=bool.fromEnvironment('NSRSVP_FIREBASE',defaultValue:false);
+const storage=FlutterSecureStorage();
+final local=FlutterLocalNotificationsPlugin();
+Future<void> main() async {WidgetsFlutterBinding.ensureInitialized();if(firebaseConfigured){try{await Firebase.initializeApp();FirebaseMessaging.onBackgroundMessage(smartRsvpBackgroundMessage);}catch(_){}}runApp(const MaterialApp(debugShowCheckedModeBanner:false,home:Shell()));}
+class Shell extends StatefulWidget {const Shell({super.key});@override State<Shell> createState()=>_ShellState();}
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
+ InAppWebViewController? web; String? agent; String? error; int progress=0; bool busy=false; bool picking=false; bool pushReady=false; bool pushOptIn=false; bool openAlerts=false; bool loading=true; bool initialPage=true; bool registering=false; DateTime? lastRegistration;
+ StreamSubscription<RemoteMessage>? incoming,opened; StreamSubscription<String>? refreshToken; Timer? registrationTimer;
+ String get platform=>Platform.isAndroid?'android':'ios';
+ @override void initState(){super.initState();WidgetsBinding.instance.addObserver(this);registrationTimer=Timer.periodic(const Duration(minutes:2),(_){if(mounted&&WidgetsBinding.instance.lifecycleState==AppLifecycleState.resumed&&pushOptIn)unawaited(registerPush());});unawaited(setup());}
+ Future<void> setup() async {try{final dir=await getTemporaryDirectory();await for(final f in dir.list()){if(f is File&&f.uri.pathSegments.last.startsWith('nsrsvp-')&&DateTime.now().difference(await f.lastModified()).inHours>=24)await f.delete();}}catch(_){}try{var id=await storage.read(key:'installation');if(id==null||!RegExp(r'^[a-f0-9]{64}$').hasMatch(id)){final r=Random.secure();id=List.generate(32,(_)=>r.nextInt(256).toRadixString(16).padLeft(2,'0')).join();await storage.write(key:'installation',value:id);}final ua=await InAppWebViewController.getDefaultUserAgent();if(mounted)setState(()=>agent='$ua NSRSVP/$platform/$buildNumber NSRSVPInstall/$id');}catch(e){if(mounted)setState(()=>error='App initialization failed. Retry.');}
+ if(firebaseConfigured){try{if(Firebase.apps.isEmpty){await Firebase.initializeApp();FirebaseMessaging.onBackgroundMessage(smartRsvpBackgroundMessage);}await local.initialize(const InitializationSettings(android:AndroidInitializationSettings('nsrsvp_notification'),iOS:DarwinInitializationSettings(requestAlertPermission:false,requestBadgePermission:false,requestSoundPermission:false)),onDidReceiveNotificationResponse:(_)=>unawaited(alerts()));await local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.createNotificationChannel(const AndroidNotificationChannel('nsrsvp_alerts','Smart RSVP alerts',importance:Importance.high));await local.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()?.createNotificationChannel(const AndroidNotificationChannel('nsrsvp_alerts_silent','Smart RSVP silent alerts',importance:Importance.high,playSound:false));pushReady=true;pushOptIn=await storage.read(key:'push_enabled')=='1';incoming=FirebaseMessaging.onMessage.listen((m){unawaited(receive(m,true));});opened=FirebaseMessaging.onMessageOpenedApp.listen((m){unawaited(receive(m,false));});refreshToken=FirebaseMessaging.instance.onTokenRefresh.listen((_) {lastRegistration=null;if(pushOptIn)unawaited(registerPush());});final launched=await local.getNotificationAppLaunchDetails();if(launched?.didNotificationLaunchApp==true)openAlerts=true;final initial=await FirebaseMessaging.instance.getInitialMessage();if(initial!=null)unawaited(receive(initial,false));if(pushOptIn)unawaited(registerPush());else unawaited(offerPush());}catch(_){pushReady=false;}}
+ }
+ @override void dispose(){WidgetsBinding.instance.removeObserver(this);registrationTimer?.cancel();incoming?.cancel();opened?.cancel();refreshToken?.cancel();super.dispose();}
+ @override void didChangeAppLifecycleState(AppLifecycleState state){if(state==AppLifecycleState.resumed){if(pushOptIn)unawaited(registerPush());else if(pushReady&&!offeredPush)unawaited(offerPush());}}
+ Future<Uri?> current()async=>Uri.tryParse((await web?.getUrl())?.toString()??'');
+ void note(String s){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(s)));}
+ Future<void> call(String method,List<Object?> args,{Uri? expected}) async {final w=web;final now=await current();if(w==null||!trusted(now)||(expected!=null&&now!=expected))return;await w.evaluateJavascript(source:'if(location.href===${jsonEncode(now.toString())}&&window.NsrsvpNative)window.NsrsvpNative.$method(${args.map(jsonEncode).join(',')});');}
+ Future<void> alerts() async {final w=web;if(w==null||loading){openAlerts=true;return;}openAlerts=false;await w.loadUrl(urlRequest:URLRequest(url:WebUri(base.resolve('notifications').toString())));}
+ Future<void> receive(RemoteMessage m,bool foreground) async {
+  if(m.data['screen']!='notifications')return;
+  if(!foreground){await alerts();}else if(pushOptIn){try{await showSmartRsvpNotification(local,m);}catch(_){note('Unable to display notification. Check notification settings.');}}
+  if(pushReady){try{final t=await FirebaseMessaging.instance.getToken();if(t!=null)await call('ack',[t,int.tryParse(m.data['cursor']??'')??0,m.data['delivery']]);}catch(_){}}
+ }
+
+ bool offeredPush=false;
+ Future<void> offerPush() async {if(offeredPush||!mounted||loading)return;final u=await current();if(!trusted(u)||u!.path.endsWith('/login'))return;final authenticated=await web?.evaluateJavascript(source:"Boolean(window.NsrsvpNative && window.NsrsvpNative.canRegister && window.NsrsvpNative.canRegister())"); // Existing explicit enable control remains available.
+ if(authenticated!=true)return;offeredPush=true;await registerPush(prompt:true);}
+ Future<void> registerPush({bool prompt=false}) async {if(registering)return;registering=true;try{if(!pushReady){if(prompt){await call('pushError',['Firebase initialization failed or client configuration missing.']);note('Firebase initialization failed. Check the build configuration.');}return;}if(prompt){final p=await FirebaseMessaging.instance.requestPermission(alert:true,badge:true,sound:true);if(p.authorizationStatus!=AuthorizationStatus.authorized&&p.authorizationStatus!=AuthorizationStatus.provisional){await call('pushError',['Notification permission not granted.']);return;}pushOptIn=true;await storage.write(key:'push_enabled',value:'1');}if(!pushOptIn)return;final permissions=await FirebaseMessaging.instance.getNotificationSettings();if(permissions.authorizationStatus!=AuthorizationStatus.authorized&&permissions.authorizationStatus!=AuthorizationStatus.provisional){pushOptIn=false;await storage.delete(key:'push_enabled');return;}if(!prompt&&lastRegistration!=null&&DateTime.now().difference(lastRegistration!).inSeconds<120)return;final now=await current();if(!trusted(now)||loading||now!.path.endsWith('/login'))return;final t=await FirebaseMessaging.instance.getToken();if(t!=null){final w=web;if(w==null)return;final result=await w.callAsyncJavaScript(functionBody:'if(location.href !== expected || !window.NsrsvpNative) return false; return await window.NsrsvpNative.push(token, platform, build);',arguments:{'expected':now.toString(),'token':t,'platform':platform,'build':buildNumber}).timeout(const Duration(seconds:25));if(result?.value==true){lastRegistration=DateTime.now();}else if(prompt){note('Push registration was not confirmed by the server. Check Alerts and try again.');}}}catch(_){if(prompt)note('Unable to register push. Check Firebase configuration and permissions.');}finally{registering=false;}}
+ Future<void> chooseContacts(Uri expected,String id) async {
+  try {
+   if(!mounted)return;
+   final picked=await Navigator.of(context).push<List<Map<String,String>>>(MaterialPageRoute(builder:(_)=>const ContactPicker()));
+   if(picked==null||picked.isEmpty){await call('contactCancel',[id],expected:expected);return;}
+   if(await current()!=expected)return;
+   await call('contacts',[picked,false,id],expected:expected);
+  } catch (_) {await call('contactCancel',[id,'Unable to read contacts. Check permission and try again.'],expected:expected);}
+  finally {picking=false;}
+ }
+ Future<void> scan(Uri expected) async {if(!mounted)return;final result=await Navigator.of(context).push<String>(MaterialPageRoute(builder:(_)=>const Scanner()));if(result!=null)await call('qr',[result],expected:expected);}
+ Future<void> nativeFlow(Uri expected) async {
+  Future<Map<String,dynamic>> request(String op,Map<String,dynamic>? data) async {
+   final w=web;final now=await current();if(w==null||!trusted(now)||now!=expected)throw StateError('The Flow page changed. Reopen the editor.');
+   final result=await w.callAsyncJavaScript(functionBody:'if(location.href !== expected || !window.NsrsvpNative) return {ok:false,error:"Session unavailable"}; return await window.NsrsvpNative.flowRequest(operation,data);',arguments:{'expected':expected.toString(),'operation':op,'data':data}).timeout(const Duration(seconds:90));
+   final value=result?.value;final raw=value is String?jsonDecode(value):value;if(raw is! Map||raw['ok']!=true)throw StateError(raw is Map?(raw['error']??'Flow request failed').toString():'Flow request failed.');return Map<String,dynamic>.from(raw['result'] as Map);
+  }
+  if(!mounted)return;await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>NativeFlowEditor(request:request,openPreview:(u)=>external(u))));if(await current()==expected)await web?.reload();
+ }
+ Future<void> action(String action,Uri expected) async {if(busy)return;busy=true;try{if(action=='contacts'){note('Open contacts using the page picker button.');return;}if(action=='qr')await scan(expected);if(action=='push')await registerPush(prompt:true);if(action=='flow')await nativeFlow(expected);}catch(_){note('Native action failed. Check device permissions and try again.');}finally{busy=false;}}
+ Future<void> external(Uri u)async{if(!['https','mailto','tel'].contains(u.scheme)||u.userInfo.isNotEmpty)return;try{if(!await launchUrl(u,mode:LaunchMode.externalApplication))note('Unable to open external link.');}catch(_){note('Unable to open external link.');}}
+ Future<void> download(DownloadStartRequest request)async {final u=Uri.tryParse(request.url.toString());if(!trusted(u)){note('External download blocked. Open the provider in your browser.');return;}final w=web;final start=await current();if(w==null||!trusted(start))return;final client=http.Client();File? output;try{final cookies=await CookieManager.instance().getCookies(url:request.url);final req=http.Request('GET',u!);req.followRedirects=false;req.headers.addAll({'Cookie':cookies.map((c)=>'${c.name}=${c.value}').join('; '),'User-Agent':agent??'','Accept':'*/*'});final r=await client.send(req).timeout(const Duration(seconds:30));final type=(r.headers['content-type']??'').split(';').first.toLowerCase();final ext=<String,String>{'application/pdf':'.pdf','text/csv':'.csv','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'.xlsx','image/png':'.png','image/jpeg':'.jpg','image/webp':'.webp','video/mp4':'.mp4','application/zip':'.zip'}[type];if(r.statusCode!=200||ext==null)throw StateError('Unsupported download');const limit=64*1024*1024;if((r.contentLength??0)>limit)throw StateError('Too large');final dir=await getTemporaryDirectory();final name=(request.suggestedFilename??'NSRSVP$ext').replaceAll(RegExp(r'[^a-zA-Z0-9._-]'),'_');output=File('${dir.path}/nsrsvp-${DateTime.now().microsecondsSinceEpoch}-${name.endsWith(ext)?name:'download$ext'}');final sink=output.openWrite();int count=0;try{await for(final b in r.stream.timeout(const Duration(seconds:30))){count+=b.length;if(count>limit)throw StateError('Too large');sink.add(b);}}finally{await sink.close();}if(count==0||await current()!=start)throw StateError('No file or page changed');await Share.shareXFiles([XFile(output.path,mimeType:type)],subject:'Smart RSVP export');output=null;}catch(_){note('Download failed or file type/size is not supported.');}finally{client.close();if(output!=null&&await output.exists())await output.delete();}}
+ Future<void> goBack()async{if(await web?.canGoBack()??false){await web?.goBack();}else{note('You are at the first page.');}}
+ @override Widget build(BuildContext context){if(agent==null)return Scaffold(body:Center(child:error==null?const BrandedLoading(full:true):Column(mainAxisSize:MainAxisSize.min,children:[Text(error!),TextButton(onPressed:setup,child:const Text('Retry'))])));return PopScope(canPop:false,onPopInvokedWithResult:(didPop,_) {if(!didPop)unawaited(goBack());},child:Scaffold(body:SafeArea(top:true,bottom:true,left:true,right:true,minimum:EdgeInsets.zero,child:Stack(children:[InAppWebView(initialUrlRequest:URLRequest(url:WebUri(base.resolve('login').toString())),initialSettings:InAppWebViewSettings(userAgent:agent,useShouldOverrideUrlLoading:true,useOnDownloadStart:true,supportMultipleWindows:true,javaScriptCanOpenWindowsAutomatically:false,allowFileAccess:false,allowFileAccessFromFileURLs:false,allowUniversalAccessFromFileURLs:false,mixedContentMode:MixedContentMode.MIXED_CONTENT_NEVER_ALLOW,mediaPlaybackRequiresUserGesture:true,allowsInlineMediaPlayback:true,isInspectable:false),onWebViewCreated:(c){web=c;c.addJavaScriptHandler(handlerName:'nsrsvpContactPicker',callback:(args)async{
+ // Answer at once with true, or with a short reason the page can show.
+ if(picking)return 'already-open';
+ if(args.length!=1||args.first is! String||!RegExp(r'^[0-9-]{7,50}$').hasMatch(args.first as String))return 'bad-request';
+ try{final u=await current();if(!contactPage(u))return 'page';if(!mounted)return 'closed';picking=true;unawaited(chooseContacts(u!,args.first as String));return true;}catch(_){picking=false;return 'app-error';}});},shouldOverrideUrlLoading:(c,n)async{if(!n.isForMainFrame)return NavigationActionPolicy.ALLOW;final u=Uri.tryParse(n.request.url.toString());final before=await current();final a=nativeAction(u,before);if(a!=null){unawaited(action(a,before!));return NavigationActionPolicy.CANCEL;}if(trusted(u)&&!u!.path.contains('/__native/'))return NavigationActionPolicy.ALLOW;if(u!=null&&trusted(before)&&['https','mailto','tel'].contains(u.scheme))unawaited(external(u));return NavigationActionPolicy.CANCEL;},onCreateWindow:(c,a)async{final u=Uri.tryParse(a.request.url.toString());if(trusted(u)){await c.loadUrl(urlRequest:URLRequest(url:WebUri(u.toString())));}else if(u!=null&&trusted(await current())){await external(u);}return false;},onLoadStart:(c,u){if(mounted)setState((){loading=true;progress=0;error=null;});},onLoadStop:(c,u)async{if(mounted)setState((){loading=false;initialPage=false;});if(u.toString().endsWith('/login')){lastRegistration=null;offeredPush=false;}if(!trusted(Uri.tryParse(u.toString()))){await c.stopLoading();return;}if(openAlerts){await alerts();return;}if(pushOptIn)unawaited(registerPush());else if(pushReady)unawaited(offerPush());},onProgressChanged:(c,p){if(mounted)setState(()=>progress=p);},onReceivedError:(c,r,e){if(r.isForMainFrame==true&&mounted)setState((){loading=false;error='Unable to load Smart RSVP. Check your connection.';});},onDownloadStartRequest:(c,r)=>unawaited(download(r))),if(loading&&error==null)Positioned.fill(child:IgnorePointer(child:BrandedLoading(full:initialPage))),if(error!=null)Center(child:Card(child:Padding(padding:const EdgeInsets.all(20),child:Column(mainAxisSize:MainAxisSize.min,children:[Text(error!),FilledButton(onPressed:(){setState(()=>error=null);web?.reload();},child:const Text('Retry'))]))))]))));}
+}
+class ContactPicker extends StatefulWidget {const ContactPicker({super.key});@override State<ContactPicker> createState()=>_ContactPickerState();}
+class _ContactPickerState extends State<ContactPicker>{
+  final selected=<String>{};
+  /// Number chosen for contacts that have more than one.
+  final chosen=<String,String>{};
+  List<Contact> contacts=[];
+  String query='';
+  String? error;
+  bool loading=true;
+  /// Names are on screen but numbers are still being read.
+  bool readingDetails=false;
+
+  @override void initState(){super.initState();WidgetsBinding.instance.addPostFrameCallback((_)=>load());}
+
+  Future<void> load() async {
+    if(!mounted)return;
+    setState((){loading=true;readingDetails=false;error=null;});
+    try{
+      final allowed=await FlutterContacts.requestPermission(readonly:true);
+      if(!mounted)return;
+      if(!allowed){setState(()=>error='Contacts permission denied. Allow Contacts for Smart RSVP in phone settings, then tap Retry.');return;}
+      // Names first: large phone books appear at once instead of after a long blank wait.
+      final names=await FlutterContacts.getContacts().timeout(const Duration(seconds:60));
+      if(!mounted)return;
+      setState((){contacts=names;loading=false;readingDetails=true;});
+      final all=await FlutterContacts.getContacts(withProperties:true).timeout(const Duration(seconds:120));
+      if(!mounted)return;
+      setState((){
+        contacts=all.where((c)=>c.phones.isNotEmpty||c.emails.isNotEmpty).toList();
+        final ids=contacts.map((c)=>c.id).toSet();
+        selected.removeWhere((id)=>!ids.contains(id));
+        readingDetails=false;
+      });
+    }catch(_){
+      if(mounted)setState(()=>error='Could not load contacts. Try again.');
+    }finally{
+      if(mounted)setState((){loading=false;readingDetails=false;});
+    }
+  }
+
+  String phoneOf(Contact c)=>chosen[c.id]??(c.phones.isEmpty?'':c.phones.first.number);
+  String emailOf(Contact c)=>c.emails.isEmpty?'':c.emails.first.address;
+
+  void toggle(Contact c,bool on){
+    if(on&&selected.length>=maxContactSelection){
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Maximum 500 contacts per import.')));
+      return;
+    }
+    setState((){if(on){selected.add(c.id);}else{selected.remove(c.id);}});
+  }
+
+  void finish()=>Navigator.pop(context,contacts.where((c)=>selected.contains(c.id)).map((c)=><String,String>{'name':c.displayName,'phone':phoneOf(c),'email':emailOf(c)}).toList());
+
+  Widget tile(Contact c){
+    final numbers=distinctNumbers(c.phones.map((p)=>p.number));
+    final Widget? detail=readingDetails?const Text('Reading number…')
+      :numbers.length>1?DropdownButton<String>(
+          isExpanded:true,
+          value:numbers.contains(phoneOf(c))?phoneOf(c):numbers.first,
+          items:[for(final n in numbers)DropdownMenuItem(value:n,child:Text(n))],
+          onChanged:(n){if(n==null)return;setState(()=>chosen[c.id]=n);if(!selected.contains(c.id))toggle(c,true);})
+      :Text(numbers.isEmpty?emailOf(c):numbers.first);
+    return CheckboxListTile(value:selected.contains(c.id),title:Text(c.displayName),subtitle:detail,onChanged:(v)=>toggle(c,v==true));
+  }
+
+  @override Widget build(BuildContext context){
+    final rows=contacts.where((c)=>contactMatches(query,c.displayName,c.phones.map((p)=>p.number),c.emails.map((e)=>e.address))).toList();
+    final picked=contacts.where((c)=>selected.contains(c.id)).toList();
+    return Scaffold(
+      appBar:AppBar(title:Text('Select contacts (${selected.length}/$maxContactSelection)')),
+      body:Column(children:[
+        const Padding(padding:EdgeInsets.all(12),child:Text('Only selected contacts are sent to Smart RSVP for review.')),
+        if(loading)const Expanded(child:Center(child:Column(mainAxisSize:MainAxisSize.min,children:[CircularProgressIndicator(),SizedBox(height:12),Text('Opening your contacts…')])))
+        else if(error!=null)Expanded(child:Center(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[Text(error!,textAlign:TextAlign.center),TextButton(onPressed:load,child:const Text('Retry'))]))))
+        else ...[
+          if(readingDetails)const LinearProgressIndicator(),
+          Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:TextField(onChanged:(s)=>setState(()=>query=s),decoration:const InputDecoration(labelText:'Search name, phone or email',prefixIcon:Icon(Icons.search)))),
+          Row(mainAxisAlignment:MainAxisAlignment.spaceEvenly,children:[
+            TextButton(onPressed:readingDetails?null:()=>setState((){for(final r in rows){if(selected.length>=maxContactSelection)break;selected.add(r.id);}}),child:const Text('Select all shown')),
+            TextButton(onPressed:selected.isEmpty?null:()=>setState(selected.clear),child:const Text('Clear')),
+          ]),
+          if(picked.isNotEmpty)SizedBox(height:48,child:ListView.separated(
+            scrollDirection:Axis.horizontal,
+            padding:const EdgeInsets.symmetric(horizontal:12),
+            itemCount:picked.length,
+            separatorBuilder:(_,__)=>const SizedBox(width:6),
+            itemBuilder:(_,i)=>InputChip(label:Text(picked[i].displayName),onDeleted:()=>toggle(picked[i],false)))),
+          Expanded(child:rows.isEmpty?const Center(child:Text('No matching contacts')):ListView.builder(itemCount:rows.length,itemBuilder:(_,i)=>tile(rows[i]))),
+          SafeArea(top:false,child:Padding(padding:const EdgeInsets.all(12),child:SizedBox(width:double.infinity,child:FilledButton(
+            onPressed:selected.isEmpty||readingDetails?null:finish,
+            child:Text(readingDetails?'Reading numbers…':selected.isEmpty?'Select contacts to continue':'Add ${selected.length} selected contact${selected.length==1?'':'s'}'))))),
+        ],
+      ]));
+  }
+}
+
+class Scanner extends StatefulWidget {const Scanner({super.key});@override State<Scanner> createState()=>_ScannerState();}
+class _ScannerState extends State<Scanner>{bool done=false;final controller=MobileScannerController(formats:[BarcodeFormat.qrCode]);@override void dispose(){controller.dispose();super.dispose();}@override Widget build(BuildContext context)=>Scaffold(appBar:AppBar(title:const Text('Scan attendance QR')),body:MobileScanner(controller:controller,onDetect:(capture){if(done)return;for(final b in capture.barcodes){final value=b.rawValue;if(value!=null&&RegExp(r'^[0-9a-fA-F-]{36}:[0-9a-fA-F]{64}$').hasMatch(value)){done=true;Navigator.pop(context,value);break;}}}));}
+
+class BrandedLoading extends StatefulWidget {final bool full;const BrandedLoading({super.key,required this.full});@override State<BrandedLoading> createState()=>_BrandedLoadingState();}
+class _BrandedLoadingState extends State<BrandedLoading> with SingleTickerProviderStateMixin {late final AnimationController motion=AnimationController(vsync:this,duration:const Duration(milliseconds:1250))..repeat(reverse:true);@override void dispose(){motion.dispose();super.dispose();}@override Widget build(BuildContext context){final reduce=MediaQuery.of(context).disableAnimations;return ColoredBox(color:widget.full?Colors.white:const Color(0x662b193d),child:Center(child:Column(mainAxisSize:MainAxisSize.min,children:[Container(padding:const EdgeInsets.all(20),decoration:BoxDecoration(color:Colors.white,borderRadius:BorderRadius.circular(24)),child:Column(mainAxisSize:MainAxisSize.min,children:[ScaleTransition(scale:reduce?const AlwaysStoppedAnimation<double>(1):Tween<double>(begin:.88,end:1).animate(CurvedAnimation(parent:motion,curve:Curves.easeInOut)),child:Image.asset('assets/app-icon.png',width:widget.full?140:64,height:widget.full?140:64)),const SizedBox(height:12),Text('Smart RSVP',style:TextStyle(fontSize:widget.full?30:18,fontWeight:FontWeight.w800,color:const Color(0xff43146f))),if(widget.full)const Text('Invitations Made Smarter.',style:TextStyle(color:Color(0xff8b5b14),fontWeight:FontWeight.w600)),const SizedBox(height:18),const SizedBox(width:26,height:26,child:CircularProgressIndicator(strokeWidth:3,color:Color(0xffa87519))),const SizedBox(height:10),const Text('Loading your workspace…',style:TextStyle(color:Color(0xff4b4054))) ]))])));}}
