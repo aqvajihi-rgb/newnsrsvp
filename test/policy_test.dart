@@ -12,4 +12,10 @@ expect(contactPage(base.resolve('contacts?group=1')),isTrue);
 expect(contactPage(base.resolve('index.php/rsvp-wizard?type=wedding')),isTrue);
 expect(contactPage(base.resolve('login')),isFalse);
 expect(contactPage(Uri.parse('https://evil.test/webs/nsrsvp/contacts')),isFalse);
+});test('phone book rows',(){
+final e=PhoneEntry.fromMap({'id':7,'name':' ','phones':['+91 98765 43210','+919876543210'],'emails':null});
+expect(e.id,'7');
+expect(e.phones,['+91 98765 43210']);
+expect(e.name,'+91 98765 43210');
+expect(e.emails,isEmpty);
 });}

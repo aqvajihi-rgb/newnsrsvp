@@ -29,6 +29,10 @@ if platform=='android':
   if node is None:node=ET.SubElement(app,'meta-data',{A('name'):name})
   node.set(A('resource') if value.startswith('@') else A('value'),value)
  tree.write(mf,encoding='unicode')
+ # Fast contact reader (see tools/MainActivity.kt) replaces the template activity.
+ mains=list(Path('android/app/src/main').rglob('MainActivity.kt'))
+ assert len(mains)==1 and 'package '+app_id in mains[0].read_text(),'Unexpected MainActivity; contact reader not installed'
+ shutil.copyfile('tools/MainActivity.kt',mains[0])
  drawable=Path('android/app/src/main/res/drawable');drawable.mkdir(parents=True,exist_ok=True);shutil.copyfile('assets/notification-icon.png',drawable/'nsrsvp_notification.png')
  shutil.copyfile('assets/app-icon.png',drawable/'nsrsvp_launch.png')
  for launch in Path('android/app/src/main/res').glob('drawable*/launch_background.xml'):

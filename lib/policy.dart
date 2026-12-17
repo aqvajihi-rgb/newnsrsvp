@@ -1,5 +1,5 @@
 const appBase = 'https://mysmartsolution.co.in/webs/nsrsvp/';
-const buildNumber = 50;
+const buildNumber = 51;
 final base = Uri.parse(appBase);
 bool trusted(Uri? url) => url != null && url.scheme == 'https' && url.host == base.host && url.port == base.port && url.userInfo.isEmpty && (url.path == base.path.substring(0,base.path.length-1) || url.path.startsWith(base.path)) && !url.pathSegments.any((s)=>s=='.'||s=='..'||s.contains('/')||s.contains('\\'));
 String? nativeAction(Uri? url, Uri? current) {
@@ -38,4 +38,19 @@ bool contactPage(Uri? url) {
   if (url == null || !trusted(url)) return false;
   final segments = url.pathSegments.where((s) => s.isNotEmpty).toList();
   return segments.isNotEmpty && (segments.last == 'contacts' || segments.last == 'rsvp-wizard');
+}
+
+/// One phone-book entry with only what the picker needs.
+class PhoneEntry {
+  PhoneEntry(this.id, String name, this.phones, this.emails)
+      : name = name.trim().isNotEmpty ? name.trim() : (phones.isNotEmpty ? phones.first : (emails.isNotEmpty ? emails.first : 'No name'));
+  factory PhoneEntry.fromMap(Map<Object?, Object?> row) => PhoneEntry(
+      '${row['id']}',
+      '${row['name'] ?? ''}',
+      distinctNumbers([for (final v in (row['phones'] as List<Object?>? ?? const [])) '$v']),
+      [for (final v in (row['emails'] as List<Object?>? ?? const [])) '$v']);
+  final String id;
+  final String name;
+  final List<String> phones;
+  final List<String> emails;
 }

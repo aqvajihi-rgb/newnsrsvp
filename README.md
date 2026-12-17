@@ -1,4 +1,4 @@
-# Smart RSVP unified Android/iOS app — build 50 (1.17.9)
+# Smart RSVP unified Android/iOS app — build 51 (1.17.10)
 
 This Flutter project is the native shell for the **updated Laravel project**, not a new backend or a second set of business screens. Default HTTPS base URL: `https://mysmartsolution.co.in/webs/nsrsvp/`. Update `lib/policy.dart` if deployment changes. App ID/bundle ID: `com.codepic.nsrsvp_mobile`. App version: 1.17.7+48. Native UI includes phone contact selection, QR scanner and secure download/share. WebView uses the existing Laravel session/CSRF, roles, tenant scope and mobile installation/version controls. The server UI remains online-only.
 

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'package:flutter/services.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_contacts/flutter_contacts.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -78,48 +79,54 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
 }
 class ContactPicker extends StatefulWidget {const ContactPicker({super.key});@override State<ContactPicker> createState()=>_ContactPickerState();}
 class _ContactPickerState extends State<ContactPicker>{
+  static const reader=MethodChannel('nsrsvp/contacts');
+  /// Kept while the app is open so the list appears at once the next time.
+  static List<PhoneEntry>? cache;
   final selected=<String>{};
   /// Number chosen for contacts that have more than one.
   final chosen=<String,String>{};
-  List<Contact> contacts=[];
+  List<PhoneEntry> contacts=[];
   String query='';
   String? error;
   bool loading=true;
-  /// Names are on screen but numbers are still being read.
-  bool readingDetails=false;
 
   @override void initState(){super.initState();WidgetsBinding.instance.addPostFrameCallback((_)=>load());}
 
-  Future<void> load() async {
+  Future<List<PhoneEntry>> read() async {
+    if(Platform.isAndroid){
+      final rows=await reader.invokeListMethod<Object?>('list').timeout(const Duration(seconds:60));
+      return [for(final r in rows??const <Object?>[]) PhoneEntry.fromMap(r as Map<Object?,Object?>)];
+    }
+    final all=await FlutterContacts.getContacts(withProperties:true).timeout(const Duration(seconds:120));
+    return [for(final c in all) PhoneEntry(c.id,c.displayName,distinctNumbers(c.phones.map((p)=>p.number)),[for(final e in c.emails) e.address])];
+  }
+
+  Future<void> load({bool refresh=false}) async {
     if(!mounted)return;
-    setState((){loading=true;readingDetails=false;error=null;});
+    setState((){loading=true;error=null;});
     try{
       final allowed=await FlutterContacts.requestPermission(readonly:true);
       if(!mounted)return;
       if(!allowed){setState(()=>error='Contacts permission denied. Allow Contacts for Smart RSVP in phone settings, then tap Retry.');return;}
-      // Names first: large phone books appear at once instead of after a long blank wait.
-      final names=await FlutterContacts.getContacts().timeout(const Duration(seconds:60));
+      var list=refresh?null:cache;
+      if(list==null){
+        list=(await read()).where((c)=>c.phones.isNotEmpty||c.emails.isNotEmpty).toList()
+          ..sort((a,b)=>a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+        cache=list;
+      }
       if(!mounted)return;
-      setState((){contacts=names;loading=false;readingDetails=true;});
-      final all=await FlutterContacts.getContacts(withProperties:true).timeout(const Duration(seconds:120));
-      if(!mounted)return;
-      setState((){
-        contacts=all.where((c)=>c.phones.isNotEmpty||c.emails.isNotEmpty).toList();
-        final ids=contacts.map((c)=>c.id).toSet();
-        selected.removeWhere((id)=>!ids.contains(id));
-        readingDetails=false;
-      });
+      final ids=list.map((c)=>c.id).toSet();
+      setState((){contacts=list!;selected.removeWhere((id)=>!ids.contains(id));});
     }catch(_){
-      if(mounted)setState(()=>error='Could not load contacts. Try again.');
+      if(mounted)setState(()=>error='Could not load contacts. Tap Retry.');
     }finally{
-      if(mounted)setState((){loading=false;readingDetails=false;});
+      if(mounted)setState(()=>loading=false);
     }
   }
 
-  String phoneOf(Contact c)=>chosen[c.id]??(c.phones.isEmpty?'':c.phones.first.number);
-  String emailOf(Contact c)=>c.emails.isEmpty?'':c.emails.first.address;
+  String phoneOf(PhoneEntry c)=>chosen[c.id]??(c.phones.isEmpty?'':c.phones.first);
 
-  void toggle(Contact c,bool on){
+  void toggle(PhoneEntry c,bool on){
     if(on&&selected.length>=maxContactSelection){
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('Maximum 500 contacts per import.')));
       return;
@@ -127,34 +134,31 @@ class _ContactPickerState extends State<ContactPicker>{
     setState((){if(on){selected.add(c.id);}else{selected.remove(c.id);}});
   }
 
-  void finish()=>Navigator.pop(context,contacts.where((c)=>selected.contains(c.id)).map((c)=><String,String>{'name':c.displayName,'phone':phoneOf(c),'email':emailOf(c)}).toList());
+  void finish()=>Navigator.pop(context,contacts.where((c)=>selected.contains(c.id)).map((c)=><String,String>{'name':c.name,'phone':phoneOf(c),'email':c.emails.isEmpty?'':c.emails.first}).toList());
 
-  Widget tile(Contact c){
-    final numbers=distinctNumbers(c.phones.map((p)=>p.number));
-    final Widget? detail=readingDetails?const Text('Reading number…')
-      :numbers.length>1?DropdownButton<String>(
+  Widget tile(PhoneEntry c){
+    final Widget detail=c.phones.length>1?DropdownButton<String>(
           isExpanded:true,
-          value:numbers.contains(phoneOf(c))?phoneOf(c):numbers.first,
-          items:[for(final n in numbers)DropdownMenuItem(value:n,child:Text(n))],
+          value:phoneOf(c),
+          items:[for(final n in c.phones)DropdownMenuItem(value:n,child:Text(n))],
           onChanged:(n){if(n==null)return;setState(()=>chosen[c.id]=n);if(!selected.contains(c.id))toggle(c,true);})
-      :Text(numbers.isEmpty?emailOf(c):numbers.first);
-    return CheckboxListTile(value:selected.contains(c.id),title:Text(c.displayName),subtitle:detail,onChanged:(v)=>toggle(c,v==true));
+      :Text(c.phones.isEmpty?c.emails.first:c.phones.first);
+    return CheckboxListTile(value:selected.contains(c.id),title:Text(c.name),subtitle:detail,onChanged:(v)=>toggle(c,v==true));
   }
 
   @override Widget build(BuildContext context){
-    final rows=contacts.where((c)=>contactMatches(query,c.displayName,c.phones.map((p)=>p.number),c.emails.map((e)=>e.address))).toList();
-    final picked=contacts.where((c)=>selected.contains(c.id)).toList();
+    final rows=query.trim().isEmpty?contacts:contacts.where((c)=>contactMatches(query,c.name,c.phones,c.emails)).toList();
+    final picked=selected.isEmpty?<PhoneEntry>[]:contacts.where((c)=>selected.contains(c.id)).toList();
     return Scaffold(
-      appBar:AppBar(title:Text('Select contacts (${selected.length}/$maxContactSelection)')),
+      appBar:AppBar(title:Text('Select contacts (${selected.length}/$maxContactSelection)'),actions:[IconButton(tooltip:'Reload contacts',icon:const Icon(Icons.refresh),onPressed:loading?null:()=>load(refresh:true))]),
       body:Column(children:[
         const Padding(padding:EdgeInsets.all(12),child:Text('Only selected contacts are sent to Smart RSVP for review.')),
         if(loading)const Expanded(child:Center(child:Column(mainAxisSize:MainAxisSize.min,children:[CircularProgressIndicator(),SizedBox(height:12),Text('Opening your contacts…')])))
-        else if(error!=null)Expanded(child:Center(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[Text(error!,textAlign:TextAlign.center),TextButton(onPressed:load,child:const Text('Retry'))]))))
+        else if(error!=null)Expanded(child:Center(child:Padding(padding:const EdgeInsets.all(16),child:Column(mainAxisSize:MainAxisSize.min,children:[Text(error!,textAlign:TextAlign.center),TextButton(onPressed:()=>load(refresh:true),child:const Text('Retry'))]))))
         else ...[
-          if(readingDetails)const LinearProgressIndicator(),
           Padding(padding:const EdgeInsets.symmetric(horizontal:12),child:TextField(onChanged:(s)=>setState(()=>query=s),decoration:const InputDecoration(labelText:'Search name, phone or email',prefixIcon:Icon(Icons.search)))),
           Row(mainAxisAlignment:MainAxisAlignment.spaceEvenly,children:[
-            TextButton(onPressed:readingDetails?null:()=>setState((){for(final r in rows){if(selected.length>=maxContactSelection)break;selected.add(r.id);}}),child:const Text('Select all shown')),
+            TextButton(onPressed:()=>setState((){for(final r in rows){if(selected.length>=maxContactSelection)break;selected.add(r.id);}}),child:const Text('Select all shown')),
             TextButton(onPressed:selected.isEmpty?null:()=>setState(selected.clear),child:const Text('Clear')),
           ]),
           if(picked.isNotEmpty)SizedBox(height:48,child:ListView.separated(
@@ -162,11 +166,11 @@ class _ContactPickerState extends State<ContactPicker>{
             padding:const EdgeInsets.symmetric(horizontal:12),
             itemCount:picked.length,
             separatorBuilder:(_,__)=>const SizedBox(width:6),
-            itemBuilder:(_,i)=>InputChip(label:Text(picked[i].displayName),onDeleted:()=>toggle(picked[i],false)))),
+            itemBuilder:(_,i)=>InputChip(label:Text(picked[i].name),onDeleted:()=>toggle(picked[i],false)))),
           Expanded(child:rows.isEmpty?const Center(child:Text('No matching contacts')):ListView.builder(itemCount:rows.length,itemBuilder:(_,i)=>tile(rows[i]))),
           SafeArea(top:false,child:Padding(padding:const EdgeInsets.all(12),child:SizedBox(width:double.infinity,child:FilledButton(
-            onPressed:selected.isEmpty||readingDetails?null:finish,
-            child:Text(readingDetails?'Reading numbers…':selected.isEmpty?'Select contacts to continue':'Add ${selected.length} selected contact${selected.length==1?'':'s'}'))))),
+            onPressed:selected.isEmpty?null:finish,
+            child:Text(selected.isEmpty?'Select contacts to continue':'Add ${selected.length} selected contact${selected.length==1?'':'s'}'))))),
         ],
       ]));
   }
